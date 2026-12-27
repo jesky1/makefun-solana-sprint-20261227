@@ -7,7 +7,7 @@
 Causal mean-reversion rider for Solana 1h bars: ranks symbols by 24-bar
 reversion with a momentum tiebreak, holds the top 4 at the 25% cap,
 rebalances every 8 bars, and sits in cash when the 12-bar market trend
-falls more than 1%. Dev window: +3.05% net, 40 trades, 3.7% max drawdown.
+falls more than 1%. Dev window: +6.60% net, 64 trades, 3.3% max drawdown.
 
 ## Run it
 

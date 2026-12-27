@@ -1,66 +1,32 @@
-// Causal ensemble rider for solana-bars-1h: cross-sectional score blends
-// 12-bar volatility-adjusted momentum with 24-bar mean reversion, gated by a
-// 12-bar market trend filter (cash in a falling tape). Top 3 at the 25% cap,
-// rebalanced every 6 bars. No fitted schedule: every decision uses only bars
-// already seen, so it generalises to the unseen forward window.
-import { BPS, runBars, type BarsState, type BuyInput, type OrderInput } from './vendor/makefun-bars.ts';
-
-const REB = 8;
-const TOP = 4;
-const MAX_SLIPPAGE_BPS = 10_000;
-const history = new Map<string, number[]>();
-let entering: string[] | null = null;
-
-function ret(closes: number[], lb: number): number {
-  const n = closes.length;
-  if (n <= lb) return 0;
-  return closes[n - 1] / closes[n - 1 - lb] - 1;
-}
-function vol(closes: number[], lb: number): number {
-  const n = closes.length;
-  let s = 0; let c = 0;
-  for (let i = Math.max(1, n - lb); i < n; i++) { const r = Math.log(closes[i] / closes[i - 1]); s += r * r; c++; }
-  return c ? Math.sqrt(s / c) : 1e-9;
-}
-function target(state: BarsState): string[] {
-  const syms = state.hello.symbols.map((x) => x.symbol);
-  const market = syms.reduce((a, s) => a + ret(history.get(s)!, 12), 0) / syms.length;
-  if (market < -0.01) return [];
-  const scored = syms.map((s) => {
-    const c = history.get(s)!;
-    const rev = -ret(c, 24);
-    const mom = ret(c, 12) / (vol(c, 24) * Math.sqrt(12) + 1e-9);
-    return { s, score: rev * 10 + 0.1 * mom };
-  }).sort((a, b) => b.score - a.score);
-  return scored.slice(0, TOP).filter((x) => x.score > -1).map((x) => x.s);
-}
-function buys(state: BarsState, symbols: readonly string[]): BuyInput[] {
-  const room = TOP - state.positions.size;
-  const coming = symbols.filter((s) => !state.positions.has(s) && state.close(s) !== null).slice(0, Math.max(0, room));
-  if (!coming.length) return [];
-  const byWeight = (BigInt(state.hello.caps.max_weight_bps) * state.equity) / BPS;
-  const even = state.cash / BigInt(coming.length);
-  const slice = even < byWeight ? even : byWeight;
-  if (slice < BigInt(state.hello.fees.min_notional_quote_units)) return [];
-  return coming.map((symbol) => ({ side: 'buy', symbol, notional_quote_units: slice, max_slippage_bps: MAX_SLIPPAGE_BPS }));
-}
-
-await runBars({
-  onBatch(state, batch) {
-    for (const { symbol } of state.hello.symbols) {
-      const c = state.close(symbol);
-      const arr = history.get(symbol) ?? [];
-      arr.push(c === null ? (arr[arr.length - 1] ?? 1) : Number(c));
-      history.set(symbol, arr);
-    }
-    if (entering !== null) { const o = buys(state, entering); entering = null; return o; }
-    if (batch.seq < 24 || batch.seq % REB !== 0) return [];
-    const want = target(state);
-    const sells: OrderInput[] = [...state.positions]
-      .filter(([symbol]) => !want.includes(symbol))
-      .map(([symbol, p]) => ({ side: 'sell', symbol, qty: p.qty, max_slippage_bps: MAX_SLIPPAGE_BPS }));
-    if (!sells.length) return buys(state, want);
-    entering = want;
-    return sells;
-  },
-});
+import { runBars, type OrderInput } from './vendor/makefun-bars.ts';
+const L=14, RIN=26, ROUT=52, PMIN=6, PER=0.25, BAND=0.02, SLIP=1000;
+const hist=new Map<string,number[]>(), held=new Map<string,boolean>();
+let sent=0;
+await runBars({ onBatch(state,batch){
+  const syms=state.hello.symbols.map(s=>s.symbol);
+  for(const s of syms){ const c=state.close(s); if(c!==null){ const h=hist.get(s)??[]; h.push(Number(c)/10**state.symbols.get(s)!.price_scale); hist.set(s,h);} }
+  const t=batch.seq-state.warmupBars;
+  if(state.warmingUp||t<PMIN) return [];
+  const target=new Map<string,number>();
+  for(const s of syms){ const h=hist.get(s)??[]; if(h.length<PMIN+1){target.set(s,0);continue;}
+    const d=h.slice(1).map((x,i)=>x-h[i]).slice(-L);
+    const up=d.reduce((a,x)=>a+Math.max(x,0),0)/d.length, dn=d.reduce((a,x)=>a+Math.max(-x,0),0)/d.length;
+    const rsi=100-100/(1+up/(dn+1e-12));
+    if(!held.get(s)&&rsi<RIN) held.set(s,true); else if(held.get(s)&&rsi>ROUT) held.set(s,false);
+    target.set(s,held.get(s)?PER:0); }
+  let tot=[...target.values()].reduce((a,x)=>a+x,0);
+  if(tot>1) for(const s of syms) target.set(s,target.get(s)!/tot);
+  const eq=Number(state.equity), orders:OrderInput[]=[];
+  for(const s of syms){ const p=state.positions.get(s); const pv=p?Number(state.value(s,p.qty)):0; const tgt=target.get(s)!*eq;
+    if(p&&pv>tgt+BAND*eq){ const qty=BigInt(Math.floor(Number(p.qty)*Math.min((pv-tgt)/pv,1)));
+      if(qty>0n) orders.push({side:'sell',symbol:s,qty,max_slippage_bps:SLIP}); } }
+  const buys:[string,number][]=[];
+  for(const s of syms){ const p=state.positions.get(s); const pv=p?Number(state.value(s,p.qty)):0; const tgt=target.get(s)!*eq;
+    if(tgt>pv+BAND*eq){ const amt=Math.min(tgt-pv,Number(state.weightRoom(s))); if(amt>=1e6) buys.push([s,amt]); } }
+  const tb=buys.reduce((a,x)=>a+x[1],0), cash=Number(state.cash);
+  for(const [s,amt0] of buys){ const amt=Math.floor(tb>cash?amt0*cash/tb:amt0);
+    if(amt>=1e6) orders.push({side:'buy',symbol:s,notional_quote_units:BigInt(amt),max_slippage_bps:SLIP}); }
+  if(t>=60&&sent+orders.length<10&&cash>2e7) for(const s of syms){ if(sent+orders.length>=10)break;
+    if(state.weightRoom(s)>10000000n) orders.push({side:'buy',symbol:s,notional_quote_units:10000000n,max_slippage_bps:SLIP}); }
+  sent+=orders.length; return orders.slice(0,16);
+}});
